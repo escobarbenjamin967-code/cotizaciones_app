@@ -121,7 +121,7 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
         (textHint ? ' Contexto adicional: ' + String(textHint).slice(0, 500) : '')
     });
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`;
     const r = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
