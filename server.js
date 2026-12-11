@@ -1,83 +1,3 @@
-const express = require('express');
-const cors = require('cors');
-const { Pool } = require('pg');
-
-const app = express();
-const PORT = process.env.PORT || 3000;
-const DATABASE_URL = process.env.DATABASE_URL;
-
-if (!DATABASE_URL) {
-  console.error('Falta la variable de entorno DATABASE_URL');
-  process.exit(1);
-}
-
-const pool = new Pool({
-  connectionString: DATABASE_URL,
-  ssl: process.env.PGSSL === 'false' ? false : { rejectUnauthorized: false }
-});
-
-app.use(cors());
-app.use(express.json({ limit: '20mb' }));
-
-async function initDb() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS proyectos (
-      id TEXT PRIMARY KEY,
-      data JSONB NOT NULL,
-      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
-  `);
-}
-
-app.get('/health', async (_req, res) => {
-  try {
-    await pool.query('SELECT 1');
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(500).json({ ok: false, error: err.message });
-  }
-});
-
-app.get('/api/proyectos', async (_req, res) => {
-  try {
-    const { rows } = await pool.query('SELECT data FROM proyectos ORDER BY updated_at ASC');
-    res.json(rows.map(r => r.data));
-  } catch (err) {
-    res.status(500).json({ error: 'Error al leer proyectos' });
-  }
-});
-
-app.put('/api/proyectos/:id', async (req, res) => {
-  const id = String(req.params.id || '').trim();
-  const proyecto = req.body;
-  if (!id || !proyecto || typeof proyecto !== 'object') {
-    return res.status(400).json({ error: 'Datos inválidos' });
-  }
-  proyecto.id = id;
-  try {
-    await pool.query(
-      `INSERT INTO proyectos (id, data, updated_at)
-       VALUES ($1, $2::jsonb, NOW())
-       ON CONFLICT (id)
-       DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()`,
-      [id, JSON.stringify(proyecto)]
-    );
-    res.json(proyecto);
-  } catch (err) {
-    res.status(500).json({ error: 'Error al guardar proyecto' });
-  }
-});
-
-app.delete('/api/proyectos/:id', async (req, res) => {
-  const id = String(req.params.id || '').trim();
-  try {
-    await pool.query('DELETE FROM proyectos WHERE id = $1', [id]);
-    res.json({ ok: true });
-  } catch (err) {
-    res.status(500).json({ error: 'Error al eliminar proyecto' });
-  }
-});
-
 app.post('/api/leer-cotizacion-visual', async (req, res) => {
   try {
     const apiKey = process.env.GEMINI_API_KEY;
@@ -110,15 +30,43 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
 
     parts.push({
       text:
-        'Analiza esta cotización o presupuesto y responde ÚNICAMENTE con un JSON válido (sin markdown ni texto extra) con esta estructura exacta: ' +
-        '{"provName":"","date":"","currency":"CLP","withIva":false,"items":[{"cat":"","desc":"","unit":"","qty":1,"price":0}]}. ' +
-        'Reglas estrictas: ' +
-        '1) currency debe ser "CLP", "UF", "USD" o "EUR". ' +
-        '2) date en formato YYYY-MM-DD si aparece fecha de cotización, o "". ' +
-        '3) NO incluyas líneas de subtotal, total, neto, IVA ni descuentos como ítems. ' +
-        '4) NO uses dimensiones ni pesos de ficha técnica (como m, kg, ton) como cantidad o precio si no corresponden a la fila cotizada. ' +
-        '5) Si un dato es dudoso o no aparece, usa "" para texto y 0 para precio (1 para cantidad).' +
-        (textHint ? ' Contexto adicional: ' + String(textHint).slice(0, 500) : '')
+        'Eres un extractor experto de cotizaciones técnicas y comerciales. Analiza TODO el contenido visible (tablas, encabezados, notas, recuadros y pies de página) y responde ÚNICAMENTE con un JSON válido (sin markdown ni texto extra) usando esta estructura exacta:\n' +
+        '{\n' +
+        '  "provName": "",\n' +
+        '  "catSugerida": "",\n' +
+        '  "date": "",\n' +
+        '  "currency": "CLP",\n' +
+        '  "withIva": false,\n' +
+        '  "condiciones": {\n' +
+        '    "formaPago": "",\n' +
+        '    "anticipoPct": "",\n' +
+        '    "lugarEntrega": "",\n' +
+        '    "plazoNum": "",\n' +
+        '    "plazoUnidad": "días hábiles",\n' +
+        '    "plazoDetalle": "",\n' +
+        '    "validezDias": "",\n' +
+        '    "validezNota": "",\n' +
+        '    "origen": "",\n' +
+        '    "arancelPct": "",\n' +
+        '    "garantiaNum": "",\n' +
+        '    "garantiaUnidad": "meses",\n' +
+        '    "incluye": "",\n' +
+        '    "noIncluye": "",\n' +
+        '    "observaciones": ""\n' +
+        '  },\n' +
+        '  "items": [\n' +
+        '    {"cat": "", "desc": "", "unit": "", "qty": 1, "price": 0}\n' +
+        '  ]\n' +
+        '}\n\n' +
+        'Instrucciones para determinar TODO con precisión:\n' +
+        '1. Determina "provName" (empresa que cotiza, ej. HORMITEK) y "catSugerida" (categoría general si es clara, ej. PREFABRICADOS, TRANSFORMADORES, EQUIPOS, SERVICIOS).\n' +
+        '2. Determina "currency" ("CLP", "UF", "USD" o "EUR"). Si los precios vienen en UF, usa "UF".\n' +
+        '3. Determina "date" en formato YYYY-MM-DD si aparece fecha de cotización, o "".\n' +
+        '4. Determina "withIva" (true si se indica +IVA / IVA 19% / neto + IVA, false si está exento o no aplica).\n' +
+        '5. En "items", extrae TODAS las líneas cotizadas reales (descripción clara, unidad/comentario en "unit", cantidad numérica en "qty" y valor unitario numérico en "price"). NO metas filas de subtotal, total, neto, IVA, direcciones, teléfonos, dimensiones sueltas ni condiciones generales como ítems.\n' +
+        '6. En "condiciones", extrae TODO lo comercial y técnico: formaPago, anticipoPct (número o ""), lugarEntrega (incoterm o lugar/obra), plazoNum (número o ""), plazoUnidad ("días hábiles", "días corridos", "meses", "semanas", etc.), plazoDetalle (desde qué hito corre el plazo), validezDias (número o ""), validezNota, origen (país/procedencia), arancelPct (número o ""), garantiaNum (número o ""), garantiaUnidad, incluye (viñetas/ítems incluidos), noIncluye (exclusiones) y observaciones (especificaciones técnicas o notas relevantes).\n' +
+        '7. Responde exclusivamente el JSON válido.' +
+        (textHint ? '\nContexto del proyecto: ' + String(textHint).slice(0, 500) : '')
     });
 
     const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${encodeURIComponent(apiKey)}`;
@@ -142,15 +90,40 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
     const data = await r.json();
     const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
     const parsed = JSON.parse(rawText);
+    const cd = (parsed.condiciones && typeof parsed.condiciones === 'object') ? parsed.condiciones : {};
+
+    const numOrEmpty = v => {
+      if (v === '' || v === null || v === undefined) return '';
+      const n = Number(String(v).replace(',', '.').replace(/[^0-9.-]/g, ''));
+      return Number.isFinite(n) ? n : '';
+    };
 
     return res.json({
       provName: String(parsed.provName || '').trim(),
+      catSugerida: String(parsed.catSugerida || '').trim(),
       date: String(parsed.date || '').trim(),
       currency: ['CLP', 'UF', 'USD', 'EUR'].includes(parsed.currency) ? parsed.currency : 'CLP',
       withIva: Boolean(parsed.withIva),
+      condiciones: {
+        formaPago: String(cd.formaPago || '').trim(),
+        anticipoPct: numOrEmpty(cd.anticipoPct),
+        lugarEntrega: String(cd.lugarEntrega || '').trim(),
+        plazoNum: numOrEmpty(cd.plazoNum),
+        plazoUnidad: String(cd.plazoUnidad || 'días hábiles').trim(),
+        plazoDetalle: String(cd.plazoDetalle || '').trim(),
+        validezDias: numOrEmpty(cd.validezDias),
+        validezNota: String(cd.validezNota || '').trim(),
+        origen: String(cd.origen || '').trim(),
+        arancelPct: numOrEmpty(cd.arancelPct),
+        garantiaNum: numOrEmpty(cd.garantiaNum),
+        garantiaUnidad: String(cd.garantiaUnidad || 'meses').trim(),
+        incluye: String(cd.incluye || '').trim(),
+        noIncluye: String(cd.noIncluye || '').trim(),
+        observaciones: String(cd.observaciones || '').trim()
+      },
       items: Array.isArray(parsed.items)
         ? parsed.items.map(it => ({
-            cat: String(it.cat || '').trim(),
+            cat: String(it.cat || parsed.catSugerida || '').trim(),
             desc: String(it.desc || '').trim(),
             unit: String(it.unit || '').trim(),
             qty: Number(it.qty) > 0 ? Number(it.qty) : 1,
@@ -162,12 +135,3 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
     return res.status(500).json({ error: err.message || 'Error interno al leer cotización visual.' });
   }
 });
-
-initDb()
-  .then(() => {
-    app.listen(PORT, () => console.log(`Servidor corriendo en puerto ${PORT}`));
-  })
-  .catch(err => {
-    console.error('Error inicializando base de datos:', err);
-    process.exit(1);
-  });
