@@ -6,7 +6,7 @@ const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-app.use(express.json({ limit: '25mb' }));
+app.use(express.json({ limit: '50mb' }));
 
 const pool = process.env.DATABASE_URL
   ? new Pool({
@@ -19,9 +19,11 @@ const pool = process.env.DATABASE_URL
   : null;
 
 const memoryProjects = new Map();
+let tableReady = false;
 
-async function ensureTable() {
+async function ensureTable(force = false) {
   if (!pool) return;
+  if (tableReady && !force) return;
   await pool.query(`
     CREATE TABLE IF NOT EXISTS proyectos (
       id TEXT PRIMARY KEY,
@@ -31,11 +33,12 @@ async function ensureTable() {
       updated_at TIMESTAMPTZ DEFAULT NOW()
     );
   `);
+  tableReady = true;
 }
 
 if (pool) {
-  ensureTable().catch((err) => {
-    console.error('Error creando tabla proyectos:', err.message);
+  ensureTable(true).catch((err) => {
+    console.error('Error inicializando tabla proyectos:', err.message);
   });
 }
 
@@ -50,14 +53,90 @@ function extractJsonText(apiPayload) {
     const parts = cand?.content?.parts || [];
     for (const part of parts) {
       if (typeof part?.text === 'string' && part.text.trim()) {
-        return part.text
+        const raw = part.text
           .replace(/^```(?:json)?\s*/i, '')
           .replace(/\s*```$/i, '')
           .trim();
+
+        const firstBrace = raw.indexOf('{');
+        const lastBrace = raw.lastIndexOf('}');
+        if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+          return raw.slice(firstBrace, lastBrace + 1);
+        }
+        return raw;
       }
     }
   }
   return '{}';
+}
+
+function toNumberOrEmpty(val) {
+  if (val === null || val === undefined || val === '') return '';
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  const cleaned = String(val)
+    .replace(/[^\d.,-]/g, '')
+    .replace(/\.(?=\d{3}(?:\D|$))/g, '')
+    .replace(',', '.');
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : '';
+}
+
+function normalizeExtractedQuote(rawObj) {
+  const obj = rawObj && typeof rawObj === 'object' ? rawObj : {};
+  const condRaw = obj.condiciones && typeof obj.condiciones === 'object' ? obj.condiciones : {};
+  const validCurrencies = ['CLP', 'UF', 'USD', 'EUR'];
+  const currency = validCurrencies.includes(String(obj.currency || '').toUpperCase())
+    ? String(obj.currency).toUpperCase()
+    : 'CLP';
+
+  const items = Array.isArray(obj.items)
+    ? obj.items
+        .filter((it) => it && typeof it === 'object')
+        .map((it) => {
+          const itemCur = validCurrencies.includes(String(it.currency || '').toUpperCase())
+            ? String(it.currency).toUpperCase()
+            : currency;
+          const qtyNum = toNumberOrEmpty(it.qty);
+          const priceNum = toNumberOrEmpty(it.price);
+          return {
+            cat: String(it.cat || '').trim(),
+            provName: String(it.provName || obj.provName || '').trim(),
+            desc: String(it.desc || '').trim(),
+            unit: String(it.unit || '').trim(),
+            qty: qtyNum === '' || qtyNum <= 0 ? 1 : qtyNum,
+            currency: itemCur,
+            price: priceNum === '' ? 0 : priceNum,
+            withIva: typeof it.withIva === 'boolean' ? it.withIva : Boolean(obj.withIva),
+          };
+        })
+        .filter((it) => it.desc || it.price > 0)
+    : [];
+
+  return {
+    provName: String(obj.provName || '').trim(),
+    catSugerida: String(obj.catSugerida || '').trim(),
+    date: String(obj.date || '').trim(),
+    currency,
+    withIva: Boolean(obj.withIva),
+    condiciones: {
+      formaPago: String(condRaw.formaPago || '').trim(),
+      anticipoPct: toNumberOrEmpty(condRaw.anticipoPct),
+      lugarEntrega: String(condRaw.lugarEntrega || '').trim(),
+      plazoNum: toNumberOrEmpty(condRaw.plazoNum),
+      plazoUnidad: String(condRaw.plazoUnidad || '').trim(),
+      plazoDetalle: String(condRaw.plazoDetalle || '').trim(),
+      validezDias: toNumberOrEmpty(condRaw.validezDias),
+      validezNota: String(condRaw.validezNota || '').trim(),
+      origen: String(condRaw.origen || '').trim(),
+      arancelPct: toNumberOrEmpty(condRaw.arancelPct),
+      garantiaNum: toNumberOrEmpty(condRaw.garantiaNum),
+      garantiaUnidad: String(condRaw.garantiaUnidad || '').trim(),
+      incluye: String(condRaw.incluye || '').trim(),
+      noIncluye: String(condRaw.noIncluye || '').trim(),
+      observaciones: String(condRaw.observaciones || '').trim(),
+    },
+    items,
+  };
 }
 
 async function extractQuoteWithGemini(images, textHint = '') {
@@ -124,6 +203,10 @@ async function extractQuoteWithGemini(images, textHint = '') {
     });
   }
 
+  if (parts.length <= 1) {
+    throw new Error('Las imágenes enviadas no contienen datos base64 válidos.');
+  }
+
   const errors = [];
 
   for (const model of VISION_MODELS) {
@@ -143,14 +226,17 @@ async function extractQuoteWithGemini(images, textHint = '') {
 
       const bodyText = await resp.text();
       if (!resp.ok) {
-        errors.push(`(${model} HTTP ${resp.status}) ${bodyText.slice(0, 220)}`);
+        console.error(`Error Gemini (${model}) HTTP ${resp.status}:`, bodyText);
+        errors.push(`(${model} HTTP ${resp.status}) ${bodyText.slice(0, 240)}`);
         continue;
       }
 
       const parsedApi = JSON.parse(bodyText);
       const cleanJson = extractJsonText(parsedApi);
-      return JSON.parse(cleanJson);
+      const parsedQuote = JSON.parse(cleanJson);
+      return normalizeExtractedQuote(parsedQuote);
     } catch (err) {
+      console.error(`Excepción Gemini (${model}):`, err);
       errors.push(`(${model}) ${err.message || err}`);
     }
   }
@@ -158,11 +244,34 @@ async function extractQuoteWithGemini(images, textHint = '') {
   throw new Error(`Gemini no pudo leer este archivo en este momento: ${errors.join(' | ')}`);
 }
 
-app.get('/api/health', (_req, res) => {
+app.use((err, _req, res, next) => {
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({
+      error: 'El archivo o proyecto supera el límite de tamaño permitido por el servidor (50 MB).',
+    });
+  }
+  if (err instanceof SyntaxError && 'body' in err) {
+    return res.status(400).json({ error: 'JSON inválido en la petición.' });
+  }
+  next(err);
+});
+
+app.get('/api/health', async (_req, res) => {
+  let dbOk = false;
+  if (pool) {
+    try {
+      await ensureTable();
+      await pool.query('SELECT 1');
+      dbOk = true;
+    } catch (err) {
+      console.error('Healthcheck DB falló:', err.message);
+    }
+  }
   res.json({
     ok: true,
     hasApiKey: Boolean(process.env.GEMINI_API_KEY),
     hasDb: Boolean(pool),
+    dbConnected: dbOk,
     models: VISION_MODELS,
   });
 });
@@ -171,11 +280,12 @@ app.get('/api/proyectos', async (_req, res) => {
   try {
     if (pool) {
       await ensureTable();
-      const { rows } = await pool.query('SELECT data FROM proyectos');
+      const { rows } = await pool.query('SELECT data FROM proyectos ORDER BY year DESC NULLS LAST, name ASC');
       return res.json(rows.map((r) => r.data));
     }
     return res.json([...memoryProjects.values()]);
   } catch (err) {
+    console.error('GET /api/proyectos error:', err);
     res.status(500).json({ error: err.message || 'Error al obtener proyectos' });
   }
 });
@@ -205,6 +315,7 @@ app.put('/api/proyectos/:id', async (req, res) => {
 
     res.json(payload);
   } catch (err) {
+    console.error('PUT /api/proyectos/:id error:', err);
     res.status(500).json({ error: err.message || 'Error al guardar proyecto' });
   }
 });
@@ -220,6 +331,7 @@ app.delete('/api/proyectos/:id', async (req, res) => {
     }
     res.json({ ok: true, id });
   } catch (err) {
+    console.error('DELETE /api/proyectos/:id error:', err);
     res.status(500).json({ error: err.message || 'Error al eliminar proyecto' });
   }
 });
@@ -233,6 +345,7 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
     const result = await extractQuoteWithGemini(images, textHint);
     res.json(result);
   } catch (err) {
+    console.error('POST /api/leer-cotizacion-visual error:', err);
     res.status(500).json({ error: err.message || 'Error al procesar cotización' });
   }
 });
