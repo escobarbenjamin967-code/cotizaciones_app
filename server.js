@@ -200,7 +200,10 @@ function buildQuotePrompt(textHint) {
 }
 
 async function callGeminiVision(model, apiKey, parts, timeoutMs = 12000) {
-  const url = `[https://generativelanguage.googleapis.com/v1beta/models/$](https://generativelanguage.googleapis.com/v1beta/models/$){encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const url = '[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)' +
+    encodeURIComponent(model) +
+    ':generateContent?key=' +
+    encodeURIComponent(apiKey);
   const r = await fetchWithTimeout(
     url,
     {
@@ -328,7 +331,10 @@ async function askFreeTextChain(systemPrompt, userPrompt, timeoutMs = 11000) {
       chain.push({
         label: model,
         run: async () => {
-          const url = `[https://generativelanguage.googleapis.com/v1beta/models/$](https://generativelanguage.googleapis.com/v1beta/models/$){encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+          const url = '[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)' +
+            encodeURIComponent(model) +
+            ':generateContent?key=' +
+            encodeURIComponent(geminiKey);
           const r = await fetchWithTimeout(
             url,
             {
