@@ -34,6 +34,11 @@ async function ensureTable(force = false) {
       updated_at TIMESTAMPTZ DEFAULT NOW()
     );
   `);
+  await pool.query(`
+    ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS year INTEGER;
+    ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS name TEXT;
+    ALTER TABLE proyectos ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW();
+  `);
   tableReady = true;
 }
 
