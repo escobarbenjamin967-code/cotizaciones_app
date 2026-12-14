@@ -75,7 +75,7 @@ function sanitizeUrl(rawUrl) {
   return u.replace(/^[\[\]()]+/, '');
 }
 
-async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+async function fetchWithTimeout(url, options = {}, timeoutMs = 12000) {
   const cleanUrl = sanitizeUrl(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -209,13 +209,17 @@ function buildQuotePrompt(textHint) {
   );
 }
 
-async function callGeminiVision(model, apiKey, parts, timeoutMs = 12000) {
+async function callGemini(model, apiKey, parts, jsonMode = false, timeoutMs = 12000) {
   const cleanModel = String(model || '').replace(/[\r\n\s]+/g, '').trim();
   const cleanKey = String(apiKey || '').replace(/[\r\n\s]+/g, '').trim();
   const url = '[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)' +
     encodeURIComponent(cleanModel) +
     ':generateContent?key=' +
     encodeURIComponent(cleanKey);
+
+  const generationConfig = { temperature: jsonMode ? 0.1 : 0.25 };
+  if (jsonMode) generationConfig.responseMimeType = 'application/json';
+
   const r = await fetchWithTimeout(
     url,
     {
@@ -223,10 +227,7 @@ async function callGeminiVision(model, apiKey, parts, timeoutMs = 12000) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         contents: [{ parts }],
-        generationConfig: {
-          temperature: 0.1,
-          responseMimeType: 'application/json'
-        }
+        generationConfig
       })
     },
     timeoutMs
@@ -236,8 +237,7 @@ async function callGeminiVision(model, apiKey, parts, timeoutMs = 12000) {
     throw new Error(`(${cleanModel} HTTP ${r.status}) ${errText.slice(0, 140)}`);
   }
   const data = await r.json();
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-  return extractJsonObject(rawText);
+  return data?.candidates?.[0]?.content?.parts?.[0]?.text || '';
 }
 
 app.post('/api/leer-cotizacion-visual', async (req, res) => {
@@ -271,122 +271,44 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
       return res.status(400).json({ error: 'Las imágenes enviadas no tienen datos válidos.' });
     }
 
-    const promptText = buildQuotePrompt(textHint);
-    parts.push({ text: promptText });
+    parts.push({ text: buildQuotePrompt(textHint) });
 
-    const chain = [
-      { label: 'Gemini 2.5 Flash', run: () => callGeminiVision('gemini-2.5-flash', geminiKey, parts, 12000) },
-      { label: 'Gemini 2.5 Flash-Lite', run: () => callGeminiVision('gemini-2.5-flash-lite', geminiKey, parts, 10000) },
-      { label: 'Gemini 2.0 Flash', run: () => callGeminiVision('gemini-2.0-flash', geminiKey, parts, 10000) }
+    const modelos = [
+      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', timeout: 14000 },
+      { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite', timeout: 11000 },
+      { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash', timeout: 11000 }
     ];
 
     let lastErr = null;
-    for (const step of chain) {
+    for (const m of modelos) {
       try {
-        const rawParsed = await step.run();
-        const normalized = normalizeParsedQuote(rawParsed, step.label);
+        const rawText = await callGemini(m.id, geminiKey, parts, true, m.timeout);
+        const parsed = extractJsonObject(rawText);
+        const normalized = normalizeParsedQuote(parsed, m.label);
         if (normalized.ok) {
           return res.json(normalized.payload);
         }
-        lastErr = new Error(`${step.label} devolvió sin datos`);
+        lastErr = new Error(`${m.label} devolvió sin datos`);
       } catch (err) {
         lastErr = err;
       }
     }
 
     return res.status(502).json({
-      error: 'Los motores gratuitos están ocupados o no pudieron leer este archivo: ' + (lastErr?.message || '')
+      error: 'Gemini no pudo leer este archivo en este momento: ' + (lastErr?.message || '')
     });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Error interno al leer cotización visual.' });
   }
 });
 
-async function askFreeTextChain(systemPrompt, userPrompt, timeoutMs = 11000) {
-  const groqKey = String(process.env.GROQ_API_KEY || '').replace(/[\r\n\s]+/g, '').trim();
-  const geminiKey = String(process.env.GEMINI_API_KEY || '').replace(/[\r\n\s]+/g, '').trim();
-
-  const chain = [];
-
-  if (groqKey) {
-    chain.push({
-      label: 'Groq Llama 3.3',
-      run: async () => {
-        const r = await fetchWithTimeout(
-          '[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)',
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${groqKey}`
-            },
-            body: JSON.stringify({
-              model: 'llama-3.3-70b-versatile',
-              temperature: 0.25,
-              messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: userPrompt }
-              ]
-            })
-          },
-          timeoutMs
-        );
-        if (!r.ok) throw new Error('Groq HTTP ' + r.status);
-        const d = await r.json();
-        return d?.choices?.[0]?.message?.content || '';
-      }
-    });
-  }
-
-  if (geminiKey) {
-    for (const model of ['gemini-2.5-flash', 'gemini-2.5-flash-lite']) {
-      chain.push({
-        label: model,
-        run: async () => {
-          const url = '[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)' +
-            encodeURIComponent(model) +
-            ':generateContent?key=' +
-            encodeURIComponent(geminiKey);
-          const r = await fetchWithTimeout(
-            url,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                contents: [{ parts: [{ text: `${systemPrompt}\n\n${userPrompt}` }] }],
-                generationConfig: { temperature: 0.25 }
-              })
-            },
-            timeoutMs
-          );
-          if (!r.ok) throw new Error(`${model} HTTP ${r.status}`);
-          const d = await r.json();
-          return d?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-        }
-      });
-    }
-  }
-
-  if (!chain.length) {
-    throw new Error('Configura GEMINI_API_KEY o GROQ_API_KEY en Render.');
-  }
-
-  let lastErr = null;
-  for (const step of chain) {
-    try {
-      const reply = await step.run();
-      if (reply && reply.trim()) {
-        return { reply: reply.trim(), motorUsado: step.label };
-      }
-    } catch (err) {
-      lastErr = err;
-    }
-  }
-  throw lastErr || new Error('Ningún motor gratuito respondió.');
-}
-
 app.post('/api/asistente-ia', async (req, res) => {
   try {
+    const geminiKey = String(process.env.GEMINI_API_KEY || '').replace(/[\r\n\s]+/g, '').trim();
+    if (!geminiKey) {
+      return res.status(500).json({ error: 'Falta configurar GEMINI_API_KEY en Render.' });
+    }
+
     const { pregunta, proyecto } = req.body || {};
     if (!String(pregunta || '').trim()) {
       return res.status(400).json({ error: 'Escribe una consulta para el asistente.' });
@@ -401,10 +323,27 @@ app.post('/api/asistente-ia', async (req, res) => {
       ? `\nContexto del proyecto activo (úsalos solo si la duda se relaciona con este proyecto):\n${JSON.stringify(proyecto, null, 2).slice(0, 12000)}\n`
       : '\nNo hay proyecto activo seleccionado.\n';
 
-    const userPrompt = `${contextBlock}\nPregunta o duda:\n${String(pregunta).trim()}`;
+    const userPrompt = `${systemPrompt}\n${contextBlock}\nPregunta o duda:\n${String(pregunta).trim()}`;
+    const parts = [{ text: userPrompt }];
 
-    const out = await askFreeTextChain(systemPrompt, userPrompt, 11000);
-    return res.json(out);
+    const modelos = [
+      { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', timeout: 12000 },
+      { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite', timeout: 10000 }
+    ];
+
+    let lastErr = null;
+    for (const m of modelos) {
+      try {
+        const reply = await callGemini(m.id, geminiKey, parts, false, m.timeout);
+        if (reply && reply.trim()) {
+          return res.json({ reply: reply.trim(), motorUsado: m.label });
+        }
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+
+    return res.status(502).json({ error: lastErr?.message || 'Gemini no respondió.' });
   } catch (err) {
     return res.status(502).json({ error: err.message || 'Error en el asistente IA.' });
   }
