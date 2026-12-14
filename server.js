@@ -66,11 +66,21 @@ app.delete('/api/proyectos/:id', async (req, res) => {
   }
 });
 
+function sanitizeUrl(rawUrl) {
+  let u = String(rawUrl || '').replace(/[\r\n\s]+/g, '').trim();
+  const mdMatch = u.match(/^\[([^\]]+)\]\([^)]+\)(.*)$/);
+  if (mdMatch) {
+    u = mdMatch[1] + mdMatch[2];
+  }
+  return u.replace(/^[\[\]()]+/, '');
+}
+
 async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+  const cleanUrl = sanitizeUrl(url);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    return await fetch(cleanUrl, { ...options, signal: controller.signal });
   } finally {
     clearTimeout(timer);
   }
@@ -200,10 +210,12 @@ function buildQuotePrompt(textHint) {
 }
 
 async function callGeminiVision(model, apiKey, parts, timeoutMs = 12000) {
+  const cleanModel = String(model || '').replace(/[\r\n\s]+/g, '').trim();
+  const cleanKey = String(apiKey || '').replace(/[\r\n\s]+/g, '').trim();
   const url = '[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)' +
-    encodeURIComponent(model) +
+    encodeURIComponent(cleanModel) +
     ':generateContent?key=' +
-    encodeURIComponent(apiKey);
+    encodeURIComponent(cleanKey);
   const r = await fetchWithTimeout(
     url,
     {
@@ -221,7 +233,7 @@ async function callGeminiVision(model, apiKey, parts, timeoutMs = 12000) {
   );
   if (!r.ok) {
     const errText = await r.text();
-    throw new Error(`(${model} HTTP ${r.status}) ${errText.slice(0, 140)}`);
+    throw new Error(`(${cleanModel} HTTP ${r.status}) ${errText.slice(0, 140)}`);
   }
   const data = await r.json();
   const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
@@ -230,7 +242,7 @@ async function callGeminiVision(model, apiKey, parts, timeoutMs = 12000) {
 
 app.post('/api/leer-cotizacion-visual', async (req, res) => {
   try {
-    const geminiKey = String(process.env.GEMINI_API_KEY || '').trim();
+    const geminiKey = String(process.env.GEMINI_API_KEY || '').replace(/[\r\n\s]+/g, '').trim();
     if (!geminiKey) {
       return res.status(500).json({ error: 'Falta configurar GEMINI_API_KEY en Render.' });
     }
@@ -291,8 +303,8 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
 });
 
 async function askFreeTextChain(systemPrompt, userPrompt, timeoutMs = 11000) {
-  const groqKey = String(process.env.GROQ_API_KEY || '').trim();
-  const geminiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  const groqKey = String(process.env.GROQ_API_KEY || '').replace(/[\r\n\s]+/g, '').trim();
+  const geminiKey = String(process.env.GEMINI_API_KEY || '').replace(/[\r\n\s]+/g, '').trim();
 
   const chain = [];
 
