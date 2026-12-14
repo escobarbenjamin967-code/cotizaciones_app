@@ -275,11 +275,10 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
 
     const modelos = [
       { id: 'gemini-2.5-flash', label: 'Gemini 2.5 Flash', timeout: 14000 },
-      { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite', timeout: 11000 },
-      { id: 'gemini-2.0-flash', label: 'Gemini 2.0 Flash', timeout: 11000 }
+      { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite', timeout: 12000 }
     ];
 
-    let lastErr = null;
+    const errores = [];
     for (const m of modelos) {
       try {
         const rawText = await callGemini(m.id, geminiKey, parts, true, m.timeout);
@@ -288,14 +287,14 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
         if (normalized.ok) {
           return res.json(normalized.payload);
         }
-        lastErr = new Error(`${m.label} devolvió sin datos`);
+        errores.push(`${m.label} devolvió sin datos`);
       } catch (err) {
-        lastErr = err;
+        errores.push(err?.message || `${m.label} falló`);
       }
     }
 
     return res.status(502).json({
-      error: 'Gemini no pudo leer este archivo en este momento: ' + (lastErr?.message || '')
+      error: 'Gemini no pudo leer este archivo en este momento: ' + errores.join(' | ')
     });
   } catch (err) {
     return res.status(500).json({ error: err.message || 'Error interno al leer cotización visual.' });
@@ -331,19 +330,20 @@ app.post('/api/asistente-ia', async (req, res) => {
       { id: 'gemini-2.5-flash-lite', label: 'Gemini 2.5 Flash-Lite', timeout: 10000 }
     ];
 
-    let lastErr = null;
+    const errores = [];
     for (const m of modelos) {
       try {
         const reply = await callGemini(m.id, geminiKey, parts, false, m.timeout);
         if (reply && reply.trim()) {
           return res.json({ reply: reply.trim(), motorUsado: m.label });
         }
+        errores.push(`${m.label} devolvió vacío`);
       } catch (err) {
-        lastErr = err;
+        errores.push(err?.message || `${m.label} falló`);
       }
     }
 
-    return res.status(502).json({ error: lastErr?.message || 'Gemini no respondió.' });
+    return res.status(502).json({ error: errores.join(' | ') || 'Gemini no respondió.' });
   } catch (err) {
     return res.status(502).json({ error: err.message || 'Error en el asistente IA.' });
   }
