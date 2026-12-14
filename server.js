@@ -53,6 +53,10 @@ const VISION_MODELS = [
   'gemini-3.8-flash',
 ];
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function extractJsonText(apiPayload) {
   const candidates = apiPayload?.candidates || [];
   for (const cand of candidates) {
@@ -105,7 +109,7 @@ function normalizeExtractedQuote(rawObj) {
           const qtyNum = toNumberOrEmpty(it.qty);
           const priceNum = toNumberOrEmpty(it.price);
           return {
-            cat: String(it.cat || '').trim(),
+            cat: String(it.cat || obj.catSugerida || '').trim(),
             provName: String(it.provName || obj.provName || '').trim(),
             desc: String(it.desc || '').trim(),
             unit: String(it.unit || '').trim(),
@@ -145,7 +149,34 @@ function normalizeExtractedQuote(rawObj) {
   };
 }
 
-async function extractQuoteWithGemini(images, textHint = '') {
+async function callModelOnce(model, apiKey, parts) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [{ role: 'user', parts }],
+      generationConfig: {
+        temperature: 0.1,
+        responseMimeType: 'application/json',
+      },
+    }),
+  });
+
+  const bodyText = await resp.text();
+  if (!resp.ok) {
+    const err = new Error(`(${model} HTTP ${resp.status}) ${bodyText.slice(0, 240)}`);
+    err.status = resp.status;
+    throw err;
+  }
+
+  const parsedApi = JSON.parse(bodyText);
+  const cleanJson = extractJsonText(parsedApi);
+  const parsedQuote = JSON.parse(cleanJson);
+  return normalizeExtractedQuote(parsedQuote);
+}
+
+async function extractQuoteWithGemini(images, textHint = '', knownCategories = []) {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
     throw new Error('Falta GEMINI_API_KEY en las variables de entorno del servidor.');
@@ -157,39 +188,46 @@ async function extractQuoteWithGemini(images, textHint = '') {
     parts.push({ text: `Contexto adicional: ${String(textHint).trim()}` });
   }
 
+  const catList = Array.isArray(knownCategories) && knownCategories.length
+    ? `\nCategorías preferidas disponibles: ${knownCategories.join(', ')}.`
+    : '';
+
   parts.push({
-    text: `Analiza esta cotización (imágenes o páginas de PDF) y devuelve ÚNICAMENTE un JSON válido con esta estructura:
+    text: `Analiza esta cotización técnica o comercial (puede venir en español, inglés, chino u otro idioma).
+Traduce al ESPAÑOL claro las descripciones de los ítems, unidades/comentarios y condiciones comerciales, PERO conserva intactos los códigos de pieza/modelo (ejemplo: 120-146-450-16ARX), normas, dimensiones, calibres, cantidades, monedas y montos.${catList}
+
+Devuelve ÚNICAMENTE un JSON válido con esta estructura:
 {
   "provName": "nombre del proveedor o vacío",
-  "catSugerida": "categoría sugerida o vacío",
+  "catSugerida": "categoría en español o vacío",
   "date": "YYYY-MM-DD o vacío",
   "currency": "CLP" | "UF" | "USD" | "EUR",
   "withIva": true | false,
   "condiciones": {
-    "formaPago": "",
+    "formaPago": "en español",
     "anticipoPct": "",
-    "lugarEntrega": "",
+    "lugarEntrega": "en español",
     "plazoNum": "",
-    "plazoUnidad": "",
-    "plazoDetalle": "",
+    "plazoUnidad": "días hábiles / meses / etc.",
+    "plazoDetalle": "en español",
     "validezDias": "",
-    "validezNota": "",
-    "origen": "",
+    "validezNota": "en español",
+    "origen": "país o región en español",
     "arancelPct": "",
     "garantiaNum": "",
-    "garantiaUnidad": "",
-    "incluye": "",
-    "noIncluye": "",
-    "observaciones": ""
+    "garantiaUnidad": "meses / años en español",
+    "incluye": "en español",
+    "noIncluye": "en español",
+    "observaciones": "en español"
   },
   "items": [
     {
-      "cat": "",
-      "provName": "",
-      "desc": "descripción del ítem",
-      "unit": "unidad o comentario",
+      "cat": "categoría en español",
+      "provName": "proveedor si aplica",
+      "desc": "descripción en español + código original si existe",
+      "unit": "unidad o comentario en español",
       "qty": 1,
-      "currency": "CLP",
+      "currency": "CLP" | "UF" | "USD" | "EUR",
       "price": 0,
       "withIva": false
     }
@@ -215,35 +253,23 @@ async function extractQuoteWithGemini(images, textHint = '') {
 
   const errors = [];
 
-  for (const model of VISION_MODELS) {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  for (let i = 0; i < VISION_MODELS.length; i++) {
+    const model = VISION_MODELS[i];
     try {
-      const resp = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ role: 'user', parts }],
-          generationConfig: {
-            temperature: 0.1,
-            responseMimeType: 'application/json',
-          },
-        }),
-      });
-
-      const bodyText = await resp.text();
-      if (!resp.ok) {
-        console.error(`Error Gemini (${model}) HTTP ${resp.status}:`, bodyText);
-        errors.push(`(${model} HTTP ${resp.status}) ${bodyText.slice(0, 240)}`);
-        continue;
-      }
-
-      const parsedApi = JSON.parse(bodyText);
-      const cleanJson = extractJsonText(parsedApi);
-      const parsedQuote = JSON.parse(cleanJson);
-      return normalizeExtractedQuote(parsedQuote);
+      return await callModelOnce(model, apiKey, parts);
     } catch (err) {
-      console.error(`Excepción Gemini (${model}):`, err);
-      errors.push(`(${model}) ${err.message || err}`);
+      console.error(`Error/Excepción Gemini (${model}):`, err.message || err);
+      errors.push(err.message || String(err));
+
+      // Si es 503 (alta demanda temporal), reintenta una vez tras breve pausa antes de pasar al siguiente modelo
+      if (err.status === 503) {
+        await sleep(1200);
+        try {
+          return await callModelOnce(model, apiKey, parts);
+        } catch (retryErr) {
+          errors.push(`(reintento ${model}) ${retryErr.message || retryErr}`);
+        }
+      }
     }
   }
 
@@ -344,11 +370,11 @@ app.delete('/api/proyectos/:id', async (req, res) => {
 
 app.post('/api/leer-cotizacion-visual', async (req, res) => {
   try {
-    const { images, textHint } = req.body || {};
+    const { images, textHint, knownCategories } = req.body || {};
     if (!Array.isArray(images) || !images.length) {
       return res.status(400).json({ error: 'No se recibieron imágenes para analizar.' });
     }
-    const result = await extractQuoteWithGemini(images, textHint);
+    const result = await extractQuoteWithGemini(images, textHint, knownCategories);
     res.json(result);
   } catch (err) {
     console.error('POST /api/leer-cotizacion-visual error:', err);
