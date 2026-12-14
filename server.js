@@ -1,17 +1,20 @@
-const express = require("express");
-const cors = require("cors");
-const { Pool } = require("pg");
+const express = require('express');
+const cors = require('cors');
+const { Pool } = require('pg');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
 
 app.use(cors());
-app.use(express.json({ limit: "25mb" }));
+app.use(express.json({ limit: '25mb' }));
 
 const pool = process.env.DATABASE_URL
   ? new Pool({
       connectionString: process.env.DATABASE_URL,
-      ssl: { rejectUnauthorized: false },
+      ssl:
+        process.env.DATABASE_URL && !process.env.DATABASE_URL.includes('localhost')
+          ? { rejectUnauthorized: false }
+          : false,
     })
   : null;
 
@@ -32,13 +35,13 @@ async function ensureTable() {
 
 if (pool) {
   ensureTable().catch((err) => {
-    console.error("Error creando tabla proyectos:", err.message);
+    console.error('Error creando tabla proyectos:', err.message);
   });
 }
 
 const VISION_MODELS = [
-  "gemini-3.5-flash-lite",
-  "gemini-3.8-flash",
+  'gemini-3.5-flash-lite',
+  'gemini-3.8-flash',
 ];
 
 function extractJsonText(apiPayload) {
@@ -46,21 +49,21 @@ function extractJsonText(apiPayload) {
   for (const cand of candidates) {
     const parts = cand?.content?.parts || [];
     for (const part of parts) {
-      if (typeof part?.text === "string" && part.text.trim()) {
+      if (typeof part?.text === 'string' && part.text.trim()) {
         return part.text
-          .replace(/^```(?:json)?\s*/i, "")
-          .replace(/\s*```$/i, "")
+          .replace(/^```(?:json)?\s*/i, '')
+          .replace(/\s*```$/i, '')
           .trim();
       }
     }
   }
-  return "{}";
+  return '{}';
 }
 
-async function extractQuoteWithGemini(images, textHint = "") {
+async function extractQuoteWithGemini(images, textHint = '') {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) {
-    throw new Error("Falta GEMINI_API_KEY en las variables de entorno del servidor.");
+    throw new Error('Falta GEMINI_API_KEY en las variables de entorno del servidor.');
   }
 
   const parts = [];
@@ -110,12 +113,12 @@ async function extractQuoteWithGemini(images, textHint = "") {
   });
 
   for (const img of Array.isArray(images) ? images : []) {
-    const raw = String(img?.base64 || "");
-    const base64Data = raw.includes(",") ? raw.split(",")[1] : raw;
+    const raw = String(img?.base64 || '');
+    const base64Data = raw.includes(',') ? raw.split(',')[1] : raw;
     if (!base64Data) continue;
     parts.push({
       inlineData: {
-        mimeType: img.mimeType || "image/jpeg",
+        mimeType: img.mimeType || 'image/jpeg',
         data: base64Data,
       },
     });
@@ -127,13 +130,13 @@ async function extractQuoteWithGemini(images, textHint = "") {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
     try {
       const resp = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          contents: [{ role: "user", parts }],
+          contents: [{ role: 'user', parts }],
           generationConfig: {
             temperature: 0.1,
-            responseMimeType: "application/json",
+            responseMimeType: 'application/json',
           },
         }),
       });
@@ -152,10 +155,10 @@ async function extractQuoteWithGemini(images, textHint = "") {
     }
   }
 
-  throw new Error(`Gemini no pudo leer este archivo en este momento: ${errors.join(" | ")}`);
+  throw new Error(`Gemini no pudo leer este archivo en este momento: ${errors.join(' | ')}`);
 }
 
-app.get("/api/health", (_req, res) => {
+app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     hasApiKey: Boolean(process.env.GEMINI_API_KEY),
@@ -164,25 +167,25 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
-app.get("/api/proyectos", async (_req, res) => {
+app.get('/api/proyectos', async (_req, res) => {
   try {
     if (pool) {
       await ensureTable();
-      const { rows } = await pool.query("SELECT data FROM proyectos");
+      const { rows } = await pool.query('SELECT data FROM proyectos');
       return res.json(rows.map((r) => r.data));
     }
     return res.json([...memoryProjects.values()]);
   } catch (err) {
-    res.status(500).json({ error: err.message || "Error al obtener proyectos" });
+    res.status(500).json({ error: err.message || 'Error al obtener proyectos' });
   }
 });
 
-app.put("/api/proyectos/:id", async (req, res) => {
+app.put('/api/proyectos/:id', async (req, res) => {
   try {
     const id = req.params.id;
     const payload = { ...(req.body || {}), id };
     const year = Number(payload.year) || new Date().getFullYear();
-    const name = String(payload.name || "");
+    const name = String(payload.name || '');
 
     if (pool) {
       await ensureTable();
@@ -202,35 +205,35 @@ app.put("/api/proyectos/:id", async (req, res) => {
 
     res.json(payload);
   } catch (err) {
-    res.status(500).json({ error: err.message || "Error al guardar proyecto" });
+    res.status(500).json({ error: err.message || 'Error al guardar proyecto' });
   }
 });
 
-app.delete("/api/proyectos/:id", async (req, res) => {
+app.delete('/api/proyectos/:id', async (req, res) => {
   try {
     const id = req.params.id;
     if (pool) {
       await ensureTable();
-      await pool.query("DELETE FROM proyectos WHERE id = $1", [id]);
+      await pool.query('DELETE FROM proyectos WHERE id = $1', [id]);
     } else {
       memoryProjects.delete(id);
     }
     res.json({ ok: true, id });
   } catch (err) {
-    res.status(500).json({ error: err.message || "Error al eliminar proyecto" });
+    res.status(500).json({ error: err.message || 'Error al eliminar proyecto' });
   }
 });
 
-app.post("/api/leer-cotizacion-visual", async (req, res) => {
+app.post('/api/leer-cotizacion-visual', async (req, res) => {
   try {
     const { images, textHint } = req.body || {};
     if (!Array.isArray(images) || !images.length) {
-      return res.status(400).json({ error: "No se recibieron imágenes para analizar." });
+      return res.status(400).json({ error: 'No se recibieron imágenes para analizar.' });
     }
     const result = await extractQuoteWithGemini(images, textHint);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: err.message || "Error al procesar cotización" });
+    res.status(500).json({ error: err.message || 'Error al procesar cotización' });
   }
 });
 
