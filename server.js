@@ -199,8 +199,8 @@ function buildQuotePrompt(textHint) {
   );
 }
 
-async function callGeminiVision(model, apiKey, parts, timeoutMs = 10000) {
-  const url = `[https://generativelanguage.googleapis.com/v1beta/models/$](https://generativelanguage.googleapis.com/v1beta/models/$){model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+async function callGeminiVision(model, apiKey, parts, timeoutMs = 12000) {
+  const url = `[https://generativelanguage.googleapis.com/v1beta/models/$](https://generativelanguage.googleapis.com/v1beta/models/$){encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const r = await fetchWithTimeout(
     url,
     {
@@ -225,47 +225,11 @@ async function callGeminiVision(model, apiKey, parts, timeoutMs = 10000) {
   return extractJsonObject(rawText);
 }
 
-async function callOpenRouterVisionFree(model, apiKey, cleanImages, promptText, timeoutMs = 11000) {
-  const content = [
-    { type: 'text', text: promptText },
-    ...cleanImages.map(img => ({
-      type: 'image_url',
-      image_url: { url: `data:${img.mimeType};base64,${img.data}` }
-    }))
-  ];
-  const r = await fetchWithTimeout(
-    '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${apiKey}`,
-        'HTTP-Referer': '[https://cotizaciones-app-l1oo.onrender.com](https://cotizaciones-app-l1oo.onrender.com)',
-        'X-Title': 'KIPREOS Cotizaciones'
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0.1,
-        messages: [{ role: 'user', content }]
-      })
-    },
-    timeoutMs
-  );
-  if (!r.ok) {
-    const errText = await r.text();
-    throw new Error(`(OpenRouter ${model} HTTP ${r.status}) ${errText.slice(0, 140)}`);
-  }
-  const data = await r.json();
-  const rawText = data?.choices?.[0]?.message?.content || '{}';
-  return extractJsonObject(rawText);
-}
-
 app.post('/api/leer-cotizacion-visual', async (req, res) => {
   try {
-    const geminiKey = process.env.GEMINI_API_KEY;
-    const openrouterKey = process.env.OPENROUTER_API_KEY;
-    if (!geminiKey && !openrouterKey) {
-      return res.status(500).json({ error: 'Falta configurar GEMINI_API_KEY o OPENROUTER_API_KEY en Render.' });
+    const geminiKey = String(process.env.GEMINI_API_KEY || '').trim();
+    if (!geminiKey) {
+      return res.status(500).json({ error: 'Falta configurar GEMINI_API_KEY en Render.' });
     }
 
     const { images, mimeType, textHint } = req.body || {};
@@ -274,14 +238,12 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
       return res.status(400).json({ error: 'No se recibieron imágenes para leer.' });
     }
 
-    const cleanImages = [];
     const parts = [];
     for (const img of list.slice(0, 5)) {
       if (!img || typeof img !== 'object') continue;
       const cleanBase64 = String(img.base64 || '').replace(/^data:[^;]+;base64,/, '').trim();
       if (!cleanBase64) continue;
       const mType = img.mimeType || mimeType || 'image/jpeg';
-      cleanImages.push({ mimeType: mType, data: cleanBase64 });
       parts.push({
         inlineData: {
           mimeType: mType,
@@ -297,22 +259,11 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
     const promptText = buildQuotePrompt(textHint);
     parts.push({ text: promptText });
 
-    const chain = [];
-    if (geminiKey) {
-      chain.push({ label: 'Gemini 2.5 Flash', run: () => callGeminiVision('gemini-2.5-flash', geminiKey, parts, 10000) });
-      chain.push({ label: 'Gemini 2.5 Flash-Lite', run: () => callGeminiVision('gemini-2.5-flash-lite', geminiKey, parts, 9000) });
-      chain.push({ label: 'Gemini 2.0 Flash', run: () => callGeminiVision('gemini-2.0-flash', geminiKey, parts, 9000) });
-    }
-    if (openrouterKey) {
-      chain.push({
-        label: 'OpenRouter Gemini Free',
-        run: () => callOpenRouterVisionFree('google/gemini-2.0-flash-exp:free', openrouterKey, cleanImages, promptText, 11000)
-      });
-      chain.push({
-        label: 'OpenRouter Qwen VL Free',
-        run: () => callOpenRouterVisionFree('qwen/qwen-2.5-vl-7b-instruct:free', openrouterKey, cleanImages, promptText, 11000)
-      });
-    }
+    const chain = [
+      { label: 'Gemini 2.5 Flash', run: () => callGeminiVision('gemini-2.5-flash', geminiKey, parts, 12000) },
+      { label: 'Gemini 2.5 Flash-Lite', run: () => callGeminiVision('gemini-2.5-flash-lite', geminiKey, parts, 10000) },
+      { label: 'Gemini 2.0 Flash', run: () => callGeminiVision('gemini-2.0-flash', geminiKey, parts, 10000) }
+    ];
 
     let lastErr = null;
     for (const step of chain) {
@@ -337,9 +288,8 @@ app.post('/api/leer-cotizacion-visual', async (req, res) => {
 });
 
 async function askFreeTextChain(systemPrompt, userPrompt, timeoutMs = 11000) {
-  const groqKey = process.env.GROQ_API_KEY;
-  const geminiKey = process.env.GEMINI_API_KEY;
-  const openrouterKey = process.env.OPENROUTER_API_KEY;
+  const groqKey = String(process.env.GROQ_API_KEY || '').trim();
+  const geminiKey = String(process.env.GEMINI_API_KEY || '').trim();
 
   const chain = [];
 
@@ -378,7 +328,7 @@ async function askFreeTextChain(systemPrompt, userPrompt, timeoutMs = 11000) {
       chain.push({
         label: model,
         run: async () => {
-          const url = `[https://generativelanguage.googleapis.com/v1beta/models/$](https://generativelanguage.googleapis.com/v1beta/models/$){model}:generateContent?key=${encodeURIComponent(geminiKey)}`;
+          const url = `[https://generativelanguage.googleapis.com/v1beta/models/$](https://generativelanguage.googleapis.com/v1beta/models/$){encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(geminiKey)}`;
           const r = await fetchWithTimeout(
             url,
             {
@@ -399,40 +349,8 @@ async function askFreeTextChain(systemPrompt, userPrompt, timeoutMs = 11000) {
     }
   }
 
-  if (openrouterKey) {
-    chain.push({
-      label: 'OpenRouter Llama Free',
-      run: async () => {
-        const r = await fetchWithTimeout(
-          '[https://openrouter.ai/api/v1/chat/completions](https://openrouter.ai/api/v1/chat/completions)',
-          {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              Authorization: `Bearer ${openrouterKey}`,
-              'HTTP-Referer': '[https://cotizaciones-app-l1oo.onrender.com](https://cotizaciones-app-l1oo.onrender.com)',
-              'X-Title': 'KIPREOS Cotizaciones'
-            },
-            body: JSON.stringify({
-              model: 'meta-llama/llama-3.3-70b-instruct:free',
-              temperature: 0.25,
-              messages: [
-                { role: 'system', content: systemPrompt },
-                { role: 'user', content: userPrompt }
-              ]
-            })
-          },
-          timeoutMs
-        );
-        if (!r.ok) throw new Error('OpenRouter HTTP ' + r.status);
-        const d = await r.json();
-        return d?.choices?.[0]?.message?.content || '';
-      }
-    });
-  }
-
   if (!chain.length) {
-    throw new Error('Configura GEMINI_API_KEY, OPENROUTER_API_KEY o GROQ_API_KEY en Render.');
+    throw new Error('Configura GEMINI_API_KEY o GROQ_API_KEY en Render.');
   }
 
   let lastErr = null;
