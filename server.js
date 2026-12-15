@@ -91,7 +91,58 @@ function toNumberOrEmpty(val) {
   return Number.isFinite(num) ? num : '';
 }
 
-function normalizeExtractedQuote(rawObj) {
+function looksLikePhoneOrContact(str) {
+  const s = String(str || '').trim();
+  if (!s) return false;
+  const n = s
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  if (/\b(fono|tel|telefono|cel|celular|movil|whatsapp|wasap|anexo|contacto|ventas|email|correo|@)\b/.test(n)) {
+    return true;
+  }
+  if (/(?:\+?56\s*)?9[\s.-]?\d{4}[\s.-]?\d{4}\b/.test(s)) return true;
+  if (/\b(?:600|800)[\s.-]?\d{3}[\s.-]?\d{3,4}\b/.test(s)) return true;
+  if (/\(\s*\d{1,3}\s*\)\s*\d[\d\s.-]{6,}/.test(s)) return true;
+
+  const digitsOnly = s.replace(/\D/g, '');
+  if (/^[+\d\s().-]{8,16}$/.test(s) && digitsOnly.length >= 8 && digitsOnly.length <= 11) {
+    return true;
+  }
+  return false;
+}
+
+function looksLikeSummaryLine(str) {
+  const n = String(str || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+
+  if (!n) return false;
+  return /^(total|subtotal|neto|iva|descuento|banco|cuenta corriente|tipo de cuenta|rut|giro)\b/.test(n);
+}
+
+function matchKnownCategory(rawCat, knownCategories = []) {
+  const clean = String(rawCat || '').trim();
+  if (!clean) return '';
+  if (!Array.isArray(knownCategories) || !knownCategories.length) return clean;
+
+  const norm = (x) =>
+    String(x || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  const target = norm(clean);
+  const exact = knownCategories.find((k) => norm(k) === target);
+  return exact || '';
+}
+
+function normalizeExtractedQuote(rawObj, knownCategories = []) {
   const obj = rawObj && typeof rawObj === 'object' ? rawObj : {};
   const condRaw = obj.condiciones && typeof obj.condiciones === 'object' ? obj.condiciones : {};
   const validCurrencies = ['CLP', 'UF', 'USD', 'EUR'];
@@ -99,17 +150,27 @@ function normalizeExtractedQuote(rawObj) {
     ? String(obj.currency).toUpperCase()
     : 'CLP';
 
+  const catSugerida = matchKnownCategory(obj.catSugerida, knownCategories);
+
   const items = Array.isArray(obj.items)
     ? obj.items
         .filter((it) => it && typeof it === 'object')
+        .filter((it) => {
+          const desc = String(it.desc || '').trim();
+          const unit = String(it.unit || '').trim();
+          if (looksLikePhoneOrContact(desc) || looksLikePhoneOrContact(unit)) return false;
+          if (looksLikeSummaryLine(desc)) return false;
+          return true;
+        })
         .map((it) => {
           const itemCur = validCurrencies.includes(String(it.currency || '').toUpperCase())
             ? String(it.currency).toUpperCase()
             : currency;
           const qtyNum = toNumberOrEmpty(it.qty);
           const priceNum = toNumberOrEmpty(it.price);
+          const matchedCat = matchKnownCategory(it.cat, knownCategories) || catSugerida;
           return {
-            cat: String(it.cat || obj.catSugerida || '').trim(),
+            cat: matchedCat,
             provName: String(it.provName || obj.provName || '').trim(),
             desc: String(it.desc || '').trim(),
             unit: String(it.unit || '').trim(),
@@ -119,12 +180,12 @@ function normalizeExtractedQuote(rawObj) {
             withIva: typeof it.withIva === 'boolean' ? it.withIva : Boolean(obj.withIva),
           };
         })
-        .filter((it) => it.desc || it.price > 0)
+        .filter((it) => it.desc && it.price >= 0)
     : [];
 
   return {
-    provName: String(obj.provName || '').trim(),
-    catSugerida: String(obj.catSugerida || '').trim(),
+    provName: looksLikePhoneOrContact(obj.provName) ? '' : String(obj.provName || '').trim(),
+    catSugerida,
     date: String(obj.date || '').trim(),
     currency,
     withIva: Boolean(obj.withIva),
@@ -149,15 +210,18 @@ function normalizeExtractedQuote(rawObj) {
   };
 }
 
-async function callModelOnce(model, apiKey, parts) {
+async function callModelOnce(model, apiKey, parts, systemInstruction) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
   const resp = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
+      systemInstruction: {
+        parts: [{ text: systemInstruction }],
+      },
       contents: [{ role: 'user', parts }],
       generationConfig: {
-        temperature: 0.1,
+        temperature: 0,
         responseMimeType: 'application/json',
       },
     }),
@@ -173,7 +237,7 @@ async function callModelOnce(model, apiKey, parts) {
   const parsedApi = JSON.parse(bodyText);
   const cleanJson = extractJsonText(parsedApi);
   const parsedQuote = JSON.parse(cleanJson);
-  return normalizeExtractedQuote(parsedQuote);
+  return parsedQuote;
 }
 
 async function extractQuoteWithGemini(images, textHint = '', knownCategories = []) {
@@ -182,50 +246,59 @@ async function extractQuoteWithGemini(images, textHint = '', knownCategories = [
     throw new Error('Falta GEMINI_API_KEY en las variables de entorno del servidor.');
   }
 
+  const catList = Array.isArray(knownCategories) && knownCategories.length
+    ? knownCategories.join(', ')
+    : '';
+
+  const systemInstruction = `
+Eres un extractor técnico estricto de cotizaciones para ingeniería y construcción (KIPREOS).
+Reglas obligatorias:
+1. Sé 100% literal y conservador: NO adivines, NO completes, NO bromees ni inventes datos que no aparezcan claramente en la cotización.
+2. Si un campo no aparece o no está claro en el documento, déjalo como "" (o 0 solo en price si no hay precio explícito). Nunca inventes plazos, garantías, anticipos, monedas ni porcentajes.
+3. NUNCA extraigas números de teléfono, celulares, anexos, WhatsApp, correos, RUTs ni datos bancarios como ítems, cantidades ni precios.
+4. NUNCA incluyas líneas de resumen o totales (Total, Subtotal, Neto, IVA, Descuento) como si fueran ítems cotizados.
+5. Para "cat" y "catSugerida", usa ÚNICAMENTE un nombre exacto de esta lista si corresponde claramente: [${catList}]. Si no encaja con seguridad, deja "".
+6. Traduce al español claro las descripciones, unidades y condiciones, pero conserva intactos códigos de modelo/pieza, normas, dimensiones, calibres, cantidades y montos.
+7. Devuelve ÚNICAMENTE JSON válido sin texto adicional.
+`.trim();
+
   const parts = [];
 
   if (textHint && String(textHint).trim()) {
-    parts.push({ text: `Contexto adicional: ${String(textHint).trim()}` });
+    parts.push({ text: `Contexto / texto de apoyo:\n${String(textHint).trim()}` });
   }
 
-  const catList = Array.isArray(knownCategories) && knownCategories.length
-    ? `\nCategorías preferidas disponibles: ${knownCategories.join(', ')}.`
-    : '';
-
   parts.push({
-    text: `Analiza esta cotización técnica o comercial (puede venir en español, inglés, chino u otro idioma).
-Traduce al ESPAÑOL claro las descripciones de los ítems, unidades/comentarios y condiciones comerciales, PERO conserva intactos los códigos de pieza/modelo (ejemplo: 120-146-450-16ARX), normas, dimensiones, calibres, cantidades, monedas y montos.${catList}
-
-Devuelve ÚNICAMENTE un JSON válido con esta estructura:
+    text: `Extrae los datos literales de esta cotización y devuélvelos en este JSON exacto:
 {
   "provName": "nombre del proveedor o vacío",
-  "catSugerida": "categoría en español o vacío",
+  "catSugerida": "categoría exacta o vacío",
   "date": "YYYY-MM-DD o vacío",
   "currency": "CLP" | "UF" | "USD" | "EUR",
   "withIva": true | false,
   "condiciones": {
-    "formaPago": "en español",
+    "formaPago": "",
     "anticipoPct": "",
-    "lugarEntrega": "en español",
+    "lugarEntrega": "",
     "plazoNum": "",
-    "plazoUnidad": "días hábiles / meses / etc.",
-    "plazoDetalle": "en español",
+    "plazoUnidad": "",
+    "plazoDetalle": "",
     "validezDias": "",
-    "validezNota": "en español",
-    "origen": "país o región en español",
+    "validezNota": "",
+    "origen": "",
     "arancelPct": "",
     "garantiaNum": "",
-    "garantiaUnidad": "meses / años en español",
-    "incluye": "en español",
-    "noIncluye": "en español",
-    "observaciones": "en español"
+    "garantiaUnidad": "",
+    "incluye": "",
+    "noIncluye": "",
+    "observaciones": ""
   },
   "items": [
     {
-      "cat": "categoría en español",
-      "provName": "proveedor si aplica",
-      "desc": "descripción en español + código original si existe",
-      "unit": "unidad o comentario en español",
+      "cat": "categoría exacta o vacío",
+      "provName": "proveedor o vacío",
+      "desc": "descripción literal en español + código original si existe",
+      "unit": "unidad o comentario literal en español",
       "qty": 1,
       "currency": "CLP" | "UF" | "USD" | "EUR",
       "price": 0,
@@ -247,8 +320,10 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura:
     });
   }
 
-  if (parts.length <= 1) {
-    throw new Error('Las imágenes enviadas no contienen datos base64 válidos.');
+  const hasTextHint = Boolean(textHint && String(textHint).trim());
+  const hasImages = parts.some((pt) => Boolean(pt.inlineData));
+  if (!hasImages && !hasTextHint) {
+    throw new Error('No se recibieron imágenes ni texto para analizar.');
   }
 
   const errors = [];
@@ -256,16 +331,17 @@ Devuelve ÚNICAMENTE un JSON válido con esta estructura:
   for (let i = 0; i < VISION_MODELS.length; i++) {
     const model = VISION_MODELS[i];
     try {
-      return await callModelOnce(model, apiKey, parts);
+      const rawQuote = await callModelOnce(model, apiKey, parts, systemInstruction);
+      return normalizeExtractedQuote(rawQuote, knownCategories);
     } catch (err) {
       console.error(`Error/Excepción Gemini (${model}):`, err.message || err);
       errors.push(err.message || String(err));
 
-      // Si es 503 (alta demanda temporal), reintenta una vez tras breve pausa antes de pasar al siguiente modelo
       if (err.status === 503) {
         await sleep(1200);
         try {
-          return await callModelOnce(model, apiKey, parts);
+          const retryQuote = await callModelOnce(model, apiKey, parts, systemInstruction);
+          return normalizeExtractedQuote(retryQuote, knownCategories);
         } catch (retryErr) {
           errors.push(`(reintento ${model}) ${retryErr.message || retryErr}`);
         }
@@ -371,8 +447,10 @@ app.delete('/api/proyectos/:id', async (req, res) => {
 app.post('/api/leer-cotizacion-visual', async (req, res) => {
   try {
     const { images, textHint, knownCategories } = req.body || {};
-    if (!Array.isArray(images) || !images.length) {
-      return res.status(400).json({ error: 'No se recibieron imágenes para analizar.' });
+    const hasImages = Array.isArray(images) && images.length > 0;
+    const hasText = typeof textHint === 'string' && textHint.trim().length > 0;
+    if (!hasImages && !hasText) {
+      return res.status(400).json({ error: 'No se recibieron imágenes ni texto para analizar.' });
     }
     const result = await extractQuoteWithGemini(images, textHint, knownCategories);
     res.json(result);
