@@ -113,15 +113,22 @@ function looksLikePhoneOrContact(str) {
   return false;
 }
 
-function looksLikeSummaryLine(str) {
+function looksLikeSummaryOrMetaLine(str) {
   const n = String(str || '')
     .trim()
     .toLowerCase()
     .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '');
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
 
-  if (!n) return false;
-  return /^(total|subtotal|neto|iva|descuento|banco|cuenta corriente|tipo de cuenta|rut|giro)\b/.test(n);
+  if (!n) return true;
+  if (/^(total|subtotal|neto|iva|descuento|banco|cuenta corriente|tipo de cuenta|rut|giro)\b/.test(n)) {
+    return true;
+  }
+  if (/^(cliente|proyecto|referencia|oferta|cotizacion n|fecha|atencion|a la atencion|estimado|estimados|siguiendo sus instrucciones|atentamente|saludos|plazo de entrega|validez de la oferta|forma de pago|condiciones de pago|incoterm|garantia|embalaje|tolerancia|lme cu|lme al)\b/.test(n)) {
+    return true;
+  }
+  return false;
 }
 
 function matchKnownCategory(rawCat, knownCategories = []) {
@@ -151,6 +158,9 @@ function normalizeExtractedQuote(rawObj, knownCategories = []) {
     : 'CLP';
 
   const catSugerida = matchKnownCategory(obj.catSugerida, knownCategories);
+  const rawProv = String(obj.provName || '').trim();
+  const cleanProv =
+    looksLikePhoneOrContact(rawProv) || /^kipreos$/i.test(rawProv) ? '' : rawProv;
 
   const items = Array.isArray(obj.items)
     ? obj.items
@@ -158,8 +168,9 @@ function normalizeExtractedQuote(rawObj, knownCategories = []) {
         .filter((it) => {
           const desc = String(it.desc || '').trim();
           const unit = String(it.unit || '').trim();
+          if (!desc) return false;
           if (looksLikePhoneOrContact(desc) || looksLikePhoneOrContact(unit)) return false;
-          if (looksLikeSummaryLine(desc)) return false;
+          if (looksLikeSummaryOrMetaLine(desc)) return false;
           return true;
         })
         .map((it) => {
@@ -169,9 +180,10 @@ function normalizeExtractedQuote(rawObj, knownCategories = []) {
           const qtyNum = toNumberOrEmpty(it.qty);
           const priceNum = toNumberOrEmpty(it.price);
           const matchedCat = matchKnownCategory(it.cat, knownCategories) || catSugerida;
+          const itProv = String(it.provName || cleanProv || '').trim();
           return {
             cat: matchedCat,
-            provName: String(it.provName || obj.provName || '').trim(),
+            provName: /^kipreos$/i.test(itProv) ? cleanProv : itProv,
             desc: String(it.desc || '').trim(),
             unit: String(it.unit || '').trim(),
             qty: qtyNum === '' || qtyNum <= 0 ? 1 : qtyNum,
@@ -184,7 +196,7 @@ function normalizeExtractedQuote(rawObj, knownCategories = []) {
     : [];
 
   return {
-    provName: looksLikePhoneOrContact(obj.provName) ? '' : String(obj.provName || '').trim(),
+    provName: cleanProv,
     catSugerida,
     date: String(obj.date || '').trim(),
     currency,
@@ -222,6 +234,7 @@ async function callModelOnce(model, apiKey, parts, systemInstruction) {
       contents: [{ role: 'user', parts }],
       generationConfig: {
         temperature: 0,
+        maxOutputTokens: 8192,
         responseMimeType: 'application/json',
       },
     }),
@@ -256,16 +269,17 @@ Reglas obligatorias:
 1. Sé 100% literal y conservador: NO adivines, NO completes, NO bromees ni inventes datos que no aparezcan claramente en la cotización.
 2. Si un campo no aparece o no está claro en el documento, déjalo como "" (o 0 solo en price si no hay precio explícito). Nunca inventes plazos, garantías, anticipos, monedas ni porcentajes.
 3. NUNCA extraigas números de teléfono, celulares, anexos, WhatsApp, correos, RUTs ni datos bancarios como ítems, cantidades ni precios.
-4. NUNCA incluyas líneas de resumen o totales (Total, Subtotal, Neto, IVA, Descuento) como si fueran ítems cotizados.
-5. Para "cat" y "catSugerida", usa ÚNICAMENTE un nombre exacto de esta lista si corresponde claramente: [${catList}]. Si no encaja con seguridad, deja "".
-6. Traduce al español claro las descripciones, unidades y condiciones, pero conserva intactos códigos de modelo/pieza, normas, dimensiones, calibres, cantidades y montos.
-7. Devuelve ÚNICAMENTE JSON válido sin texto adicional.
+4. NUNCA incluyas líneas de resumen o totales (Total, Subtotal, Neto, IVA, Descuento), encabezados ("Cliente:", "Proyecto:", "Referencia:", "Oferta:", "Cotización N°"), direcciones ni cláusulas de condiciones ("Plazo de entrega", "Validez de la oferta", "Forma de pago", "Incoterm", "Tolerancia", "Embalaje", "LME") como ítems. Lleva las condiciones comerciales al objeto "condiciones".
+5. Para "provName", pon el proveedor/fabricante que emite la cotización (nunca el cliente "KIPREOS" si aparece como cliente).
+6. Para "cat" y "catSugerida", usa ÚNICAMENTE un nombre exacto de esta lista si corresponde claramente: [${catList}]. Si no encaja con seguridad, deja "".
+7. Lee TODAS las páginas e imágenes enviadas de arriba a abajo y respeta las columnas de tablas (cantidad, unidad, precio unitario, moneda). Traduce al español claro las descripciones, unidades y condiciones, pero conserva intactos códigos de modelo/pieza, normas, dimensiones, calibres, cantidades y montos.
+8. Devuelve ÚNICAMENTE JSON válido sin texto adicional.
 `.trim();
 
   const parts = [];
 
   if (textHint && String(textHint).trim()) {
-    parts.push({ text: `Contexto / texto de apoyo:\n${String(textHint).trim()}` });
+    parts.push({ text: `Contexto / texto extraído de apoyo:\n${String(textHint).trim().slice(0, 12000)}` });
   }
 
   parts.push({
