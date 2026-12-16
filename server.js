@@ -83,11 +83,41 @@ function extractJsonText(apiPayload) {
 function toNumberOrEmpty(val) {
   if (val === null || val === undefined || val === '') return '';
   if (typeof val === 'number' && Number.isFinite(val)) return val;
-  const cleaned = String(val)
-    .replace(/[^\d.,-]/g, '')
-    .replace(/\.(?=\d{3}(?:\D|$))/g, '')
-    .replace(',', '.');
-  const num = Number(cleaned);
+  let s = String(val).trim();
+  if (!s) return '';
+  if (/[a-zA-Z?¿@]/.test(s) && !/^(?:clp|uf|usd|us\$|eur|€|\$)\s*-?[\d.,]+$/i.test(s)) {
+    return '';
+  }
+  s = s.replace(/\b(?:clp|uf|usd|us\$|eur|€|\$)\b/gi, '').trim();
+  if (!/^-?[\d.,]+$/.test(s)) return '';
+
+  const hasComma = s.includes(',');
+  const hasDot = s.includes('.');
+  if (hasComma && hasDot) {
+    if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+      s = s.replace(/\./g, '').replace(',', '.');
+    } else {
+      s = s.replace(/,/g, '');
+    }
+  } else if (hasComma) {
+    const parts = s.split(',');
+    if (parts.length === 2 && parts[1].length === 3 && Number(parts[0]) >= 100) {
+      s = parts.join('');
+    } else {
+      s = s.replace(',', '.');
+    }
+  } else if (hasDot) {
+    const dotParts = s.split('.');
+    if (dotParts.length > 2) {
+      s = dotParts.join('');
+    } else if (dotParts.length === 2 && dotParts[1].length === 3) {
+      const asThousand = Number(dotParts.join(''));
+      const asDecimal = Number(s);
+      s = asThousand > 5000 ? String(asThousand) : String(asDecimal);
+    }
+  }
+
+  const num = Number(s);
   return Number.isFinite(num) ? num : '';
 }
 
@@ -273,7 +303,9 @@ Reglas obligatorias:
 5. Para "provName", pon el proveedor/fabricante que emite la cotización (nunca el cliente "KIPREOS" si aparece como cliente).
 6. Para "cat" y "catSugerida", usa ÚNICAMENTE un nombre exacto de esta lista si corresponde claramente: [${catList}]. Si no encaja con seguridad, deja "".
 7. Lee TODAS las páginas e imágenes enviadas de arriba a abajo y respeta las columnas de tablas (cantidad, unidad, precio unitario, moneda). Traduce al español claro las descripciones, unidades y condiciones, pero conserva intactos códigos de modelo/pieza, normas, dimensiones, calibres, cantidades y montos.
-8. Devuelve ÚNICAMENTE JSON válido sin texto adicional.
+8. En tablas con columnas de cantidad, descripción/tipo, precio unitario y subtotal, asigna a "qty" la cantidad y a "price" el precio unitario (nunca el subtotal de la fila). Si el precio unitario no está definido o dice algo como "¿Seccion??" o "A consultar", deja "price" en 0.
+9. Si en el contexto aparece una cotización ya iniciada, úsala solo como referencia de estilo/categoría/moneda, pero no inventes ítems que no estén en la cotización subida.
+10. Devuelve ÚNICAMENTE JSON válido sin texto adicional.
 `.trim();
 
   const parts = [];
